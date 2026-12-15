@@ -58,8 +58,9 @@ import {
 } from "./logger";
 import { equityStatus } from "./equity";
 import { postgresDatabase } from "./postgres";
+import { EaMonitor } from "./ea_monitor";
 
-export { AccountCoordinator };
+export { AccountCoordinator, EaMonitor };
 
 const AGENTS = [
   "SCANNER",
@@ -97,6 +98,81 @@ async function requireAuth(request: Request, env: Env) {
   return authorized(request, env)
     ? null
     : json({ error: "Unauthorized" }, 401);
+}
+
+function constantTimeEqual(supplied: string, expected: string): boolean {
+  if (!expected || supplied.length !== expected.length) return false;
+  let diff = 0;
+  for (let index = 0; index < supplied.length; index++) {
+    diff |= supplied.charCodeAt(index) ^ expected.charCodeAt(index);
+  }
+  return diff === 0;
+}
+
+function eaMonitorStub(env: Env) {
+  const id = env.EA_MONITOR.idFromName("global");
+  return env.EA_MONITOR.get(id);
+}
+
+// EA heartbeat / Telegram alert routes. They run before the PostgreSQL
+// binding is created so that alerts keep working if the database is down.
+async function eaMonitorRoute(
+  request: Request,
+  env: Env,
+  url: URL
+): Promise<Response | null> {
+  const path = url.pathname;
+
+  if (path === "/api/v1/telegram/webhook" && request.method === "POST") {
+    const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+    if (!constantTimeEqual(secret, env.TELEGRAM_WEBHOOK_SECRET || "")) {
+      return json({ error: "Unauthorized" }, 401);
+    }
+    const stub = eaMonitorStub(env);
+    await stub.fetch("https://ea-monitor/telegram", {
+      method: "POST",
+      body: await request.text()
+    });
+    return json({ ok: true });
+  }
+
+  const routes: Record<string, { method: string; target: string }> = {
+    "/api/v1/ea/heartbeat": { method: "POST", target: "/heartbeat" },
+    "/api/v1/ea/event": { method: "POST", target: "/event" },
+    "/api/v1/ea/status": { method: "GET", target: "/status" },
+    "/api/v1/ea/test-telegram": { method: "POST", target: "/test" }
+  };
+  const route = routes[path];
+  if (!route) return null;
+  if (request.method !== route.method) {
+    return json({ error: "Method not allowed" }, 405);
+  }
+  if (!env.EA_MONITOR_KEY) {
+    return json({ error: "EA monitor key is not configured" }, 503);
+  }
+  const supplied = request.headers.get("x-ea-key") || "";
+  const ok =
+    constantTimeEqual(supplied, env.EA_MONITOR_KEY) ||
+    (route.method === "GET" && authorized(request, env));
+  if (!ok) return json({ error: "Unauthorized" }, 401);
+
+  const body = route.method === "POST" ? await request.text() : undefined;
+  if (body !== undefined && body.length > 16_384) {
+    return json({ error: "Payload too large" }, 413);
+  }
+  const stub = eaMonitorStub(env);
+  const res = await stub.fetch(`https://ea-monitor${route.target}`, {
+    method: route.method,
+    headers: { "content-type": "application/json" },
+    body
+  });
+  return new Response(res.body, {
+    status: res.status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
 }
 
 function executorAuthorized(request: Request, env: Env): Response | null {
@@ -137,6 +213,14 @@ export default {
         execution_scope: "DEMO_ONLY",
         bridge_gate_required: true
       });
+    }
+
+    if (
+      url.pathname.startsWith("/api/v1/ea/") ||
+      url.pathname === "/api/v1/telegram/webhook"
+    ) {
+      const eaResponse = await eaMonitorRoute(request, env, url);
+      if (eaResponse) return eaResponse;
     }
 
     try {
