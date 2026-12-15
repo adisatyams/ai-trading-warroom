@@ -181,3 +181,38 @@ Pending UNCERTAIN intents are listed in `GET /api/v1/executor/status`
   deferred.
 - Cron schedules use UTC.
 - Use Cloudflare Access or another strong authentication layer for the dashboard before exposing it publicly. The static dashboard is a starter UI; its admin buttons prompt for the API key and should be replaced with a proper Access-protected session flow before production.
+
+
+## EA Monitor (PC/MT5 down alerts to Telegram)
+
+EAs such as EA Perkasa (v1.33+) POST a heartbeat every 60 s to
+`/api/v1/ea/heartbeat`. The `EaMonitor` Durable Object (does not use
+PostgreSQL) keeps the last-seen time per terminal and chart and uses its alarm
+to send Telegram alerts:
+
+- PC / MT5 down: no heartbeat from any chart of a terminal for
+  `EA_STALE_SECONDS` (default 180). Reminders every `EA_DOWN_REMINDER_MINUTES`
+  (30), at most `EA_DOWN_MAX_REMINDERS` (3). Recovery message with downtime.
+- One chart silent while others are alive.
+- MT5 disconnected from the broker for `EA_BROKER_DISCONNECT_SECONDS` (120).
+- AutoTrading / Algo Trading switched off.
+- Trade open/close summaries, cut loss and stop-out events sent by the EA.
+
+Secrets:
+
+```bash
+npx wrangler secret put EA_MONITOR_KEY          # long random value, also typed into the EA input MonitorKey
+npx wrangler secret put TELEGRAM_BOT_TOKEN      # from @BotFather (if not set yet)
+npx wrangler secret put TELEGRAM_CHAT_ID        # your chat id (if not set yet)
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET # optional, for the /status bot command
+```
+
+Test: `curl -X POST -H "x-ea-key: <EA_MONITOR_KEY>" https://<worker>/api/v1/ea/test-telegram`.
+Status: `curl -H "x-ea-key: <EA_MONITOR_KEY>" https://<worker>/api/v1/ea/status`.
+
+Optional Telegram `/status` command: register the webhook once with
+`https://api.telegram.org/bot<TOKEN>/setWebhook?url=https://<worker>/api/v1/telegram/webhook&secret_token=<TELEGRAM_WEBHOOK_SECRET>`.
+Only messages from `TELEGRAM_CHAT_ID` are answered.
+
+In MT5: Tools > Options > Expert Advisors > tick "Allow WebRequest for listed
+URL" and add the Worker URL (`https://<worker>`).
